@@ -1,14 +1,18 @@
 """STIB/MIVB integration for Home Assistant."""
 from __future__ import annotations
 
+import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.util import dt as dt_util
 
 from .api import StibMivbApiClient, _normalize_point_id
 from .const import (
@@ -19,7 +23,10 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     STIB_LINE_INFO,
+    TIMETABLE_MAX_AGE_DAYS,
+    TIMETABLE_MIN_DAYS_LEFT,
 )
+from .timetable import INDEX_VERSION, build_index
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -74,6 +81,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await coordinator.async_config_entry_first_refresh()
 
+    # Offline timetable: load the cached index now, (re)build it in the background
+    # when missing or stale, and check again once a day.
+    await coordinator.async_setup_timetable()
+    entry.async_on_unload(
+        async_track_time_interval(hass, coordinator.async_check_timetable, timedelta(hours=24))
+    )
+
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -88,6 +102,15 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unload_ok:
         hass.data[DOMAIN].pop(entry.entry_id)
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete the cached offline timetable when the entry is removed."""
+    await _timetable_store(hass, entry).async_remove()
+
+
+def _timetable_store(hass: HomeAssistant, entry: ConfigEntry) -> Store:
+    return Store(hass, 1, f"{DOMAIN}.timetable.{entry.entry_id}")
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -114,6 +137,10 @@ class StibMivbCoordinator(DataUpdateCoordinator):
         # Built once at setup via async_build_static_lines().
         # This is what sensor.py uses to pre-create all sensors.
         self.static_lines: dict[str, list[dict]] = {}
+        # Offline timetable index (see timetable.py), None until loaded/built.
+        self.timetable: dict | None = None
+        self._timetable_store = _timetable_store(hass, entry)
+        self._timetable_task: asyncio.Task | None = None
         super().__init__(
             hass,
             _LOGGER,
@@ -180,6 +207,65 @@ class StibMivbCoordinator(DataUpdateCoordinator):
                 name_fr,
                 [(s["line_id"], s["dest_fr"]) for s in skeletons],
             )
+
+    # ── Offline timetable ────────────────────────────────────────────────────
+
+    def _timetable_scope(self) -> tuple[list[str], list[str]]:
+        """Stops and lines the timetable must cover."""
+        groups = self.entry.options.get(CONF_STOP_GROUPS) or self.entry.data.get(CONF_STOP_GROUPS, [])
+        stops = sorted({pid for group in groups for pid in group.get("point_ids", [])})
+        lines = sorted({s["line_id"] for skeletons in self.static_lines.values() for s in skeletons})
+        return stops, lines
+
+    def _timetable_needs_refresh(self) -> bool:
+        index = self.timetable
+        if not index:
+            return True
+        if [index.get("stops"), index.get("lines")] != list(self._timetable_scope()):
+            return True
+        built = dt_util.parse_datetime(index.get("built_at") or "")
+        if built is None or dt_util.utcnow() - built > timedelta(days=TIMETABLE_MAX_AGE_DAYS):
+            return True
+        try:
+            end = datetime.strptime(index.get("feed_end_date") or "", "%Y%m%d").date()
+        except ValueError:
+            return False
+        return (end - dt_util.now().date()).days < TIMETABLE_MIN_DAYS_LEFT
+
+    async def async_setup_timetable(self) -> None:
+        """Load the cached timetable and schedule a rebuild if needed."""
+        stored = await self._timetable_store.async_load()
+        if isinstance(stored, dict) and stored.get("version") == INDEX_VERSION:
+            self.timetable = stored
+        await self.async_check_timetable()
+
+    async def async_check_timetable(self, _now: datetime | None = None) -> None:
+        """Rebuild the timetable in the background when missing or stale."""
+        if self._timetable_task is not None and not self._timetable_task.done():
+            return
+        if self._timetable_needs_refresh():
+            self._timetable_task = self.entry.async_create_background_task(
+                self.hass, self._async_refresh_timetable(), name=f"{DOMAIN} timetable refresh"
+            )
+
+    async def _async_refresh_timetable(self) -> None:
+        stops, lines = self._timetable_scope()
+        if not stops or not lines:
+            return
+        try:
+            raw = await self.client.download_gtfs()
+            index = await self.hass.async_add_executor_job(build_index, raw, set(stops), set(lines))
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Offline timetable not updated (GTFS download/parse failed): %s", err)
+            return
+        index.update(stops=stops, lines=lines, built_at=dt_util.utcnow().isoformat())
+        self.timetable = index
+        await self._timetable_store.async_save(index)
+        _LOGGER.debug(
+            "Offline timetable built from feed %s (valid until %s): %d stop/line pairs",
+            index.get("feed_version"), index.get("feed_end_date"), len(index.get("departures", {})),
+        )
+        self.async_update_listeners()
 
     async def _async_update_data(self) -> dict:
         """

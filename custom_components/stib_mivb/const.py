@@ -22,6 +22,18 @@ API_WAITING_TIMES = f"{API_BASE}/rt/WaitingTimes"
 
 API_KEY_HEADER = "bmc-partner-key"
 
+# Static GTFS feed (ZIP, ~18 MB): line colours/types and the offline timetable
+GTFS_URL = "https://api-management-opendata-production.azure-api.net/api/gtfs/feed/stibmivb/static/"
+# Rebuild the offline timetable when it is this old, or when the feed ends within
+# TIMETABLE_MIN_DAYS_LEFT days.  STIB publishes a new feed almost every day.
+TIMETABLE_MAX_AGE_DAYS = 7
+TIMETABLE_MIN_DAYS_LEFT = 3
+TIMETABLE_DEPARTURES = 3  # scheduled departures exposed per sensor
+
+ATTR_SCHEDULED_DEPARTURES = "scheduled_departures"
+ATTR_NEXT_SCHEDULED_DEPARTURE = "next_scheduled_departure"
+ATTR_NEXT_SCHEDULED_MINUTES = "next_scheduled_departure_minutes"
+
 ATTR_NEXT_PASSAGE = "next_passage"
 ATTR_LATITUDE = "latitude"
 ATTR_LONGITUDE = "longitude"

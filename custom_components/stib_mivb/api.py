@@ -13,6 +13,7 @@ from .const import (
     API_STOP_DETAILS,
     API_STOPS_BY_LINE,
     API_WAITING_TIMES,
+    GTFS_URL,
     LANGUAGE_FRENCH,
 )
 
@@ -61,6 +62,10 @@ class StibMivbApiClient:
         ) as resp:
             resp.raise_for_status()
             return await resp.read()
+
+    async def download_gtfs(self) -> bytes:
+        """Download the static GTFS feed (ZIP)."""
+        return await self._get_bytes(GTFS_URL)
 
     async def _get(self, url: str, params: dict | None = None) -> dict:
         """Make a GET request and return the JSON response."""
@@ -535,10 +540,6 @@ class StibMivbApiClient:
         import io
         import zipfile
 
-        GTFS_URL = (
-            "https://api-management-opendata-production.azure-api.net"
-            "/api/gtfs/feed/stibmivb/static/"
-        )
         ROUTE_TYPE_MAP = {0: "tram", 1: "metro", 3: "bus"}
 
         try:

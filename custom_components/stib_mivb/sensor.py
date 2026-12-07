@@ -12,8 +12,10 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from . import StibMivbCoordinator
+from .api import _normalize_point_id
 from .const import (
     ATTR_DESTINATION,
     ATTR_IS_BOARDING,
@@ -22,7 +24,10 @@ from .const import (
     ATTR_LONGITUDE,
     ATTR_MESSAGE,
     ATTR_NEXT_PASSAGE,
+    ATTR_NEXT_SCHEDULED_DEPARTURE,
+    ATTR_NEXT_SCHEDULED_MINUTES,
     ATTR_POINT_IDS,
+    ATTR_SCHEDULED_DEPARTURES,
     ATTR_STOP_NAME_FR,
     ATTR_STOP_NAME_NL,
     CONF_LANGUAGE,
@@ -31,7 +36,9 @@ from .const import (
     LANGUAGE_FRENCH,
     STIB_LINE_INFO,
     STIB_TYPE_LABEL,
+    TIMETABLE_DEPARTURES,
 )
+from .timetable import next_departures
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -97,6 +104,8 @@ class StibMivbSensor(CoordinatorEntity[StibMivbCoordinator], SensorEntity):
     _attr_state_class = SensorStateClass.MEASUREMENT
     _attr_native_unit_of_measurement = "min"
     _attr_icon = "mdi:bus-clock"
+    # The scheduled times move every minute: keep them out of the recorder.
+    _unrecorded_attributes = frozenset({ATTR_SCHEDULED_DEPARTURES, ATTR_NEXT_SCHEDULED_MINUTES})
 
     def __init__(
         self,
@@ -116,6 +125,9 @@ class StibMivbSensor(CoordinatorEntity[StibMivbCoordinator], SensorEntity):
         self._line_id: str = passage["line_id"]
         self._dest_fr: str = passage.get("dest_fr") or passage.get("rt_dest_fr", "")
         self._dest_nl: str = passage.get("dest_nl") or passage.get("rt_dest_nl", "")
+        self._schedule_point_ids = self._points_serving(
+            coordinator, self._point_ids, self._line_id, passage.get("direction", "")
+        )
 
         stop_display = self._name_fr if language == LANGUAGE_FRENCH else self._name_nl
         dest_display = self._dest_fr if language == LANGUAGE_FRENCH else self._dest_nl
@@ -131,6 +143,38 @@ class StibMivbSensor(CoordinatorEntity[StibMivbCoordinator], SensorEntity):
             name=stop_display,
             manufacturer="STIB/MIVB",
             model=f"Stop group – {', '.join(self._point_ids)}",
+        )
+
+    @staticmethod
+    def _points_serving(
+        coordinator: StibMivbCoordinator, point_ids: list[str], line_id: str, direction: str
+    ) -> list[str]:
+        """
+        Stop points of the group served by this line in this direction.
+
+        A stop group usually has one platform per direction, so this keeps the
+        timetable from mixing both directions.  Empty when the line index is
+        unknown: better no scheduled time than one for the wrong direction.
+        """
+        pid_index: dict = getattr(coordinator.client, "_point_to_lines", {})
+        result = []
+        for pid in point_ids:
+            entries = pid_index.get(pid, []) + pid_index.get(_normalize_point_id(pid), [])
+            if any(
+                e.get("line_id") == line_id and (not direction or e.get("direction") == direction)
+                for e in entries
+            ):
+                result.append(pid)
+        return result
+
+    def _scheduled(self) -> list:
+        return next_departures(
+            self.coordinator.timetable,
+            self._schedule_point_ids,
+            self._line_id,
+            dt_util.utcnow(),
+            dt_util.get_default_time_zone(),
+            count=TIMETABLE_DEPARTURES,
         )
 
     @property
@@ -156,6 +200,7 @@ class StibMivbSensor(CoordinatorEntity[StibMivbCoordinator], SensorEntity):
         next_passage_minutes = self.coordinator.client._minutes_until(next_passage_ts)
         line_info = self.coordinator.line_info.get(self._line_id, STIB_LINE_INFO.get(self._line_id, {}))
         line_type = line_info.get("type", "bus")
+        scheduled = self._scheduled()
 
         return {
             "current_passage": p.get("current_passage"),
@@ -174,6 +219,13 @@ class StibMivbSensor(CoordinatorEntity[StibMivbCoordinator], SensorEntity):
             "line_type_label": STIB_TYPE_LABEL.get(line_type, "B"),
             "line_color": line_info.get("color", "#888888"),
             "line_text_color": line_info.get("text_color", "#FFFFFF"),
+            # Offline timetable (GTFS): what is scheduled, also when real-time
+            # data is missing (night, outage), e.g. tomorrow's first vehicle.
+            ATTR_NEXT_SCHEDULED_DEPARTURE: scheduled[0].isoformat() if scheduled else None,
+            ATTR_NEXT_SCHEDULED_MINUTES: (
+                int((scheduled[0] - dt_util.utcnow()).total_seconds() // 60) if scheduled else None
+            ),
+            ATTR_SCHEDULED_DEPARTURES: [d.isoformat() for d in scheduled],
         }
 
     @property
