@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
 from typing import Any
 
 from homeassistant.components.sensor import SensorEntity, SensorStateClass
@@ -19,6 +20,8 @@ from .api import _normalize_point_id
 from .const import (
     ATTR_DESTINATION,
     ATTR_IS_BOARDING,
+    ATTR_LAST_DEPARTURE,
+    ATTR_LAST_SCHEDULED_DEPARTURE,
     ATTR_LATITUDE,
     ATTR_LINE_ID,
     ATTR_LONGITUDE,
@@ -38,7 +41,7 @@ from .const import (
     STIB_TYPE_LABEL,
     TIMETABLE_DEPARTURES,
 )
-from .timetable import next_departures
+from .timetable import day_departures, match_departure, upcoming_departures
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -167,15 +170,33 @@ class StibMivbSensor(CoordinatorEntity[StibMivbCoordinator], SensorEntity):
                 result.append(pid)
         return result
 
-    def _scheduled(self) -> list:
-        return next_departures(
-            self.coordinator.timetable,
-            self._schedule_point_ids,
-            self._line_id,
-            dt_util.utcnow(),
-            dt_util.get_default_time_zone(),
-            count=TIMETABLE_DEPARTURES,
-        )
+    def _timetable_info(self, live_minutes: int | None) -> dict[str, Any]:
+        """Scheduled departures and last-departure-of-the-day attributes."""
+        index = self.coordinator.timetable
+        stops, line = self._schedule_point_ids, self._line_id
+        now = dt_util.utcnow()
+        tz = dt_util.get_default_time_zone()
+        upcoming = upcoming_departures(index, stops, line, now, tz, count=TIMETABLE_DEPARTURES)
+
+        # The departure the sensor is about: the live vehicle when there is one
+        # (matched to its scheduled trip, it may run late), else the next scheduled.
+        shown = None
+        if live_minutes is not None:
+            shown = match_departure(index, stops, line, now + timedelta(minutes=live_minutes), tz)
+        elif upcoming:
+            shown = upcoming[0]
+        service_day = shown[1] if shown else (upcoming[0][1] if upcoming else None)
+        day_deps = day_departures(index, stops, line, service_day, tz) if service_day else []
+
+        return {
+            ATTR_NEXT_SCHEDULED_DEPARTURE: upcoming[0][0].isoformat() if upcoming else None,
+            ATTR_NEXT_SCHEDULED_MINUTES: (
+                int((upcoming[0][0] - now).total_seconds() // 60) if upcoming else None
+            ),
+            ATTR_SCHEDULED_DEPARTURES: [when.isoformat() for when, _day in upcoming],
+            ATTR_LAST_DEPARTURE: bool(shown and day_deps and shown[0] == day_deps[-1]),
+            ATTR_LAST_SCHEDULED_DEPARTURE: day_deps[-1].isoformat() if day_deps else None,
+        }
 
     @property
     def _current_passage(self) -> dict:
@@ -200,7 +221,6 @@ class StibMivbSensor(CoordinatorEntity[StibMivbCoordinator], SensorEntity):
         next_passage_minutes = self.coordinator.client._minutes_until(next_passage_ts)
         line_info = self.coordinator.line_info.get(self._line_id, STIB_LINE_INFO.get(self._line_id, {}))
         line_type = line_info.get("type", "bus")
-        scheduled = self._scheduled()
 
         return {
             "current_passage": p.get("current_passage"),
@@ -220,12 +240,9 @@ class StibMivbSensor(CoordinatorEntity[StibMivbCoordinator], SensorEntity):
             "line_color": line_info.get("color", "#888888"),
             "line_text_color": line_info.get("text_color", "#FFFFFF"),
             # Offline timetable (GTFS): what is scheduled, also when real-time
-            # data is missing (night, outage), e.g. tomorrow's first vehicle.
-            ATTR_NEXT_SCHEDULED_DEPARTURE: scheduled[0].isoformat() if scheduled else None,
-            ATTR_NEXT_SCHEDULED_MINUTES: (
-                int((scheduled[0] - dt_util.utcnow()).total_seconds() // 60) if scheduled else None
-            ),
-            ATTR_SCHEDULED_DEPARTURES: [d.isoformat() for d in scheduled],
+            # data is missing (night, outage), e.g. tomorrow's first vehicle,
+            # and whether the vehicle shown is the last one of the day.
+            **self._timetable_info(p.get("minutes")),
         }
 
     @property

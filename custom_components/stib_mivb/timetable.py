@@ -153,6 +153,59 @@ def service_runs(service: dict | None, day: date) -> bool:
     )
 
 
+def day_departures(
+    index: dict | None, stop_ids: list[str], line_id: str, day: date, tz: tzinfo
+) -> list[datetime]:
+    """
+    All departures of a line from the given stops on one service day, sorted.
+
+    A service day's trips after midnight ("24:30") belong to that day, so the
+    last departure of Monday can be at 00:25 on Tuesday.
+    """
+    if not index:
+        return []
+    services = index.get("services", {})
+    midnight = datetime.combine(day, time(0), tzinfo=tz)
+    found = {
+        midnight + timedelta(seconds=secs)
+        for stop_id in stop_ids
+        for secs, service_id, _headsign in index.get("departures", {}).get(f"{stop_id}|{line_id}", [])
+        if service_runs(services.get(service_id), day)
+    }
+    return sorted(found)
+
+
+def upcoming_departures(
+    index: dict | None,
+    stop_ids: list[str],
+    line_id: str,
+    now: datetime,
+    tz: tzinfo,
+    count: int = 3,
+    horizon_days: int = 2,
+) -> list[tuple[datetime, date]]:
+    """
+    Next scheduled departures after `now`, each with its service day.
+
+    Looks from yesterday's service day (GTFS times past 24:00 belong to it) up to
+    `horizon_days` ahead, so at night it returns tomorrow's first vehicles.
+    """
+    if not index:
+        return []
+    local_now = now.astimezone(tz)
+    found: dict[datetime, date] = {}
+    for offset in range(-1, horizon_days + 1):
+        day = local_now.date() + timedelta(days=offset)
+        for when in day_departures(index, stop_ids, line_id, day, tz):
+            if when > local_now:
+                found.setdefault(when, day)
+        # A day's late trips ("24:30") can run after the next day's first ones,
+        # so only stop once a full later day has been looked at as well.
+        if len(found) >= count and offset >= 1:
+            break
+    return sorted(found.items())[:count]
+
+
 def next_departures(
     index: dict | None,
     stop_ids: list[str],
@@ -162,28 +215,33 @@ def next_departures(
     count: int = 3,
     horizon_days: int = 2,
 ) -> list[datetime]:
-    """
-    Next scheduled departures of a line from any of the given stops, after `now`.
+    """Next scheduled departures of a line from any of the given stops, after `now`."""
+    return [when for when, _day in upcoming_departures(index, stop_ids, line_id, now, tz, count, horizon_days)]
 
-    Looks from yesterday's service day (GTFS times past 24:00 belong to it) up to
-    `horizon_days` ahead, so at night it returns tomorrow's first vehicles.
+
+def match_departure(
+    index: dict | None,
+    stop_ids: list[str],
+    line_id: str,
+    expected: datetime,
+    tz: tzinfo,
+    max_late: timedelta = timedelta(minutes=20),
+    max_early: timedelta = timedelta(minutes=2),
+) -> tuple[datetime, date] | None:
     """
-    if not index:
-        return []
-    services = index.get("services", {})
-    deps_by_key = index.get("departures", {})
-    local_now = now.astimezone(tz)
-    found: list[datetime] = []
-    for offset in range(-1, horizon_days + 1):
-        day = local_now.date() + timedelta(days=offset)
-        midnight = datetime.combine(day, time(0), tzinfo=tz)
-        for stop_id in stop_ids:
-            for secs, service_id, _headsign in deps_by_key.get(f"{stop_id}|{line_id}", []):
-                when = midnight + timedelta(seconds=secs)
-                if when > local_now and service_runs(services.get(service_id), day):
-                    found.append(when)
-        # A day's late trips ("24:30") can run after the next day's first ones,
-        # so only stop once a full later day has been looked at as well.
-        if len(found) >= count and offset >= 1:
-            break
-    return sorted(set(found))[:count]
+    The scheduled departure a real-time vehicle expected at `expected` most
+    likely is, with its service day.  None when nothing matches.
+
+    Vehicles run late far more often than early, so this is the latest departure
+    scheduled at most `max_early` after the expected time (and at most `max_late`
+    before it), not simply the closest one: with a bus every 15 min, a
+    second-to-last bus 10 min late must not be taken for the last one.
+    """
+    local = expected.astimezone(tz)
+    best: tuple[datetime, date] | None = None
+    for offset in (-1, 0):
+        day = local.date() + timedelta(days=offset)
+        for when in day_departures(index, stop_ids, line_id, day, tz):
+            if local - max_late <= when <= local + max_early and (best is None or when > best[0]):
+                best = (when, day)
+    return best

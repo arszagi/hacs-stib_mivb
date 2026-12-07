@@ -33,6 +33,8 @@ TIMETABLE_DEPARTURES = 3  # scheduled departures exposed per sensor
 ATTR_SCHEDULED_DEPARTURES = "scheduled_departures"
 ATTR_NEXT_SCHEDULED_DEPARTURE = "next_scheduled_departure"
 ATTR_NEXT_SCHEDULED_MINUTES = "next_scheduled_departure_minutes"
+ATTR_LAST_DEPARTURE = "last_departure"
+ATTR_LAST_SCHEDULED_DEPARTURE = "last_scheduled_departure"
 
 ATTR_NEXT_PASSAGE = "next_passage"
 ATTR_LATITUDE = "latitude"
