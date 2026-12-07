@@ -17,6 +17,7 @@ Monitor real-time waiting times for the **Brussels public transport network (STI
 - **Official STIB line colours** — loaded from the GTFS feed at install time
 - **Vehicle type detection** — bus / tram / metro per line, with label B / T / M
 - **Service messages** — "Ne pas embarquer", "Ligne déviée", "Temps théorique"
+- **Offline timetable** — next scheduled departures from the GTFS timetable, also at night or during a real-time outage (e.g. tomorrow's first vehicle)
 - **Optimised API usage** — only your monitored stops are fetched (~2 KB per refresh instead of ~1 MB)
 - **Configurable polling interval** (default 30 s, min 10 s)
 - **Add or remove stops** at any time via the integration options
@@ -86,6 +87,27 @@ Each sensor is named **`Line <LINE> – <STOP> → <DESTINATION>`**. Home Assist
 | `stop_name_nl` | string | Stop name in Dutch |
 | `latitude` / `longitude` | float | Stop GPS coordinates |
 | `point_ids` | list | Physical platform IDs grouped under this stop |
+| `next_scheduled_departure` | ISO timestamp \| `None` | Next departure **according to the timetable** (GTFS), independent of real-time data: at night it is the next morning's first vehicle |
+| `next_scheduled_departure_minutes` | int \| `None` | Minutes until `next_scheduled_departure` |
+| `scheduled_departures` | list | The next 3 scheduled departures (ISO timestamps) |
+| `last_departure` | bool | `true` when the vehicle shown is the **last one of the day** from this stop in this direction (the real-time API has no such flag) |
+| `last_scheduled_departure` | ISO timestamp \| `None` | Time of the day's last departure, e.g. 00:54 for a bus whose last trip leaves after midnight |
+
+### Offline timetable
+
+The real-time API only reports vehicles that are currently en route, so a sensor has no value at night or during an outage. The `next_scheduled_departure` attributes fill that gap from the official GTFS timetable, e.g. to show *"first bus at 05:42"*:
+
+```yaml
+{{ (state_attr('sensor.line_21_michel_ange_maes', 'next_scheduled_departure') | as_datetime | as_local).strftime('%H:%M') }}
+```
+
+`last_departure` tells you when the vehicle on its way is the last one of the day, e.g. for a warning. With real-time data, the vehicle is matched to its scheduled trip: the latest departure scheduled at most 2 minutes after its expected time and at most 20 minutes before it, so a late last bus is still recognised and a late second-to-last bus is not mistaken for the last one. Without real-time data it applies to the next scheduled departure. A "day" is a service day: trips after midnight still belong to the previous evening.
+
+```yaml
+{% if is_state_attr('sensor.line_21_michel_ange_maes', 'last_departure', true) %}Last bus!{% endif %}
+```
+
+The timetable is read from the same GTFS feed as the line colours, for your configured stops and lines only, and cached on disk (`.storage/stib_mivb.timetable.<entry_id>`, typically a few hundred KB). It is rebuilt in the background once a week, or sooner when the feed is about to expire or when you change the stops: one ~18 MB download, then a few seconds of parsing. Sundays, public holidays and other calendar exceptions are taken into account. Only departures where you can board are kept (not arrivals at the terminus). These are theoretical times: delays and diversions only show up in the real-time value.
 
 ### Service messages
 
@@ -221,6 +243,7 @@ grid_options:
 | STIB Open Data | `static/stopsByLine` | Line directions and canonical destinations |
 | STIB Open Data | `static/StopDetails` | Stop catalogue (names, coordinates) |
 | STIB GTFS | `routes.txt` | Official line colours and vehicle types |
+| STIB GTFS | `trips.txt`, `stop_times.txt`, `calendar.txt`, `calendar_dates.txt` | Offline timetable (scheduled departures) |
 
 All endpoints require the `bmc-partner-key` header with your API key.
 
